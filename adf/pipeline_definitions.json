@@ -1,0 +1,240 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "factoryName": {
+      "type": "string",
+      "metadata": {
+        "description": "Azure Data Factory name"
+      }
+    },
+    "adlsAccountName": {
+      "type": "string",
+      "metadata": {
+        "description": "ADLS Gen2 storage account name"
+      }
+    },
+    "sqlServerConnectionString": {
+      "type": "securestring",
+      "metadata": {
+        "description": "Source SQL Server connection string"
+      }
+    }
+  },
+  "resources": [
+    {
+      "name": "[concat(parameters('factoryName'), '/PL_Bronze_SqlServer_Ingest')]",
+      "type": "Microsoft.DataFactory/factories/pipelines",
+      "apiVersion": "2018-06-01",
+      "properties": {
+        "description": "Ingests data from SQL Server source tables into ADLS Gen2 Bronze zone, partitioned by ingestion date.",
+        "parameters": {
+          "sourceTableName": {
+            "type": "string",
+            "defaultValue": "dbo.orders"
+          },
+          "targetContainer": {
+            "type": "string",
+            "defaultValue": "bronze"
+          },
+          "ingestionDate": {
+            "type": "string",
+            "defaultValue": "@formatDateTime(utcNow(), 'yyyy-MM-dd')"
+          }
+        },
+        "activities": [
+          {
+            "name": "Copy_SqlServer_To_Bronze",
+            "type": "Copy",
+            "dependsOn": [],
+            "policy": {
+              "timeout": "0.12:00:00",
+              "retry": 3,
+              "retryIntervalInSeconds": 30
+            },
+            "typeProperties": {
+              "source": {
+                "type": "SqlServerSource",
+                "sqlReaderQuery": "@concat('SELECT *, GETUTCDATE() AS _ingested_at FROM ', pipeline().parameters.sourceTableName)",
+                "queryTimeout": "02:00:00",
+                "partitionOption": "None"
+              },
+              "sink": {
+                "type": "ParquetSink",
+                "storeSettings": {
+                  "type": "AzureBlobFSWriteSettings"
+                },
+                "formatSettings": {
+                  "type": "ParquetWriteSettings"
+                }
+              },
+              "enableStaging": false,
+              "translator": {
+                "type": "TabularTranslator",
+                "typeConversion": true
+              }
+            },
+            "inputs": [
+              {
+                "referenceName": "DS_SqlServer_Source",
+                "type": "DatasetReference",
+                "parameters": {
+                  "tableName": "@pipeline().parameters.sourceTableName"
+                }
+              }
+            ],
+            "outputs": [
+              {
+                "referenceName": "DS_ADLS_Bronze_Parquet",
+                "type": "DatasetReference",
+                "parameters": {
+                  "container": "@pipeline().parameters.targetContainer",
+                  "folderPath": "@concat(pipeline().parameters.sourceTableName, '/year=', formatDateTime(utcNow(), 'yyyy'), '/month=', formatDateTime(utcNow(), 'MM'), '/day=', formatDateTime(utcNow(), 'dd'))",
+                  "fileName": "@concat(pipeline().parameters.sourceTableName, '_', formatDateTime(utcNow(), 'yyyyMMdd_HHmmss'), '.parquet')"
+                }
+              }
+            ]
+          },
+          {
+            "name": "Log_Ingestion_Metadata",
+            "type": "SqlServerStoredProcedure",
+            "dependsOn": [
+              {
+                "activity": "Copy_SqlServer_To_Bronze",
+                "dependencyConditions": ["Succeeded"]
+              }
+            ],
+            "typeProperties": {
+              "storedProcedureName": "usp_LogPipelineRun",
+              "storedProcedureParameters": {
+                "PipelineName": { "value": "@pipeline().Pipeline", "type": "String" },
+                "RunId": { "value": "@pipeline().RunId", "type": "String" },
+                "SourceTable": { "value": "@pipeline().parameters.sourceTableName", "type": "String" },
+                "RowsWritten": { "value": "@activity('Copy_SqlServer_To_Bronze').output.rowsWritten", "type": "Int64" },
+                "Status": { "value": "Succeeded", "type": "String" },
+                "ExecutionTime": { "value": "@utcNow()", "type": "String" }
+              }
+            }
+          }
+        ],
+        "triggers": [
+          {
+            "name": "TR_Daily_Bronze_Ingest",
+            "type": "ScheduleTrigger",
+            "typeProperties": {
+              "recurrence": {
+                "frequency": "Hour",
+                "interval": 1,
+                "startTime": "2026-01-01T02:00:00Z",
+                "timeZone": "UTC"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "[concat(parameters('factoryName'), '/PL_Silver_Synapse_Transform')]",
+      "type": "Microsoft.DataFactory/factories/pipelines",
+      "apiVersion": "2018-06-01",
+      "properties": {
+        "description": "Triggers Synapse Spark notebook to transform Bronze Parquet data to Silver Delta tables.",
+        "parameters": {
+          "bronzeTableName": {
+            "type": "string",
+            "defaultValue": "orders"
+          },
+          "silverSchemaVersion": {
+            "type": "string",
+            "defaultValue": "v1"
+          }
+        },
+        "activities": [
+          {
+            "name": "Check_Bronze_Arrival",
+            "type": "GetMetadata",
+            "typeProperties": {
+              "fieldList": ["exists", "lastModified", "itemCount"],
+              "storeSettings": {
+                "type": "AzureBlobFSReadSettings",
+                "recursive": false
+              }
+            }
+          },
+          {
+            "name": "If_Bronze_Exists",
+            "type": "IfCondition",
+            "dependsOn": [
+              {
+                "activity": "Check_Bronze_Arrival",
+                "dependencyConditions": ["Succeeded"]
+              }
+            ],
+            "typeProperties": {
+              "expression": {
+                "value": "@activity('Check_Bronze_Arrival').output.exists",
+                "type": "Expression"
+              },
+              "ifTrueActivities": [
+                {
+                  "name": "Run_Silver_Notebook",
+                  "type": "SynapseNotebook",
+                  "typeProperties": {
+                    "notebook": {
+                      "referenceName": "silver_transformation",
+                      "type": "NotebookReference"
+                    },
+                    "parameters": {
+                      "bronze_table": {
+                        "value": "@pipeline().parameters.bronzeTableName",
+                        "type": "string"
+                      },
+                      "schema_version": {
+                        "value": "@pipeline().parameters.silverSchemaVersion",
+                        "type": "string"
+                      }
+                    },
+                    "sparkPool": {
+                      "referenceName": "sparkpoolmedium",
+                      "type": "BigDataPoolReference"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "[concat(parameters('factoryName'), '/PL_Gold_Load_AzureSQL')]",
+      "type": "Microsoft.DataFactory/factories/pipelines",
+      "apiVersion": "2018-06-01",
+      "properties": {
+        "description": "Loads Gold aggregations from Synapse SQL serverless views into Azure SQL for downstream consumption.",
+        "activities": [
+          {
+            "name": "Copy_Gold_To_AzureSQL",
+            "type": "Copy",
+            "typeProperties": {
+              "source": {
+                "type": "AzureSqlSource",
+                "sqlReaderQuery": "SELECT * FROM gold.vw_orders_daily_summary WHERE summary_date >= DATEADD(DAY, -1, CAST(GETUTCDATE() AS DATE))",
+                "queryTimeout": "02:00:00"
+              },
+              "sink": {
+                "type": "AzureSqlSink",
+                "writeBehavior": "upsert",
+                "upsertSettings": {
+                  "useTempDB": true,
+                  "keys": ["summary_date", "region_code"]
+                },
+                "tableOption": "autoCreate"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

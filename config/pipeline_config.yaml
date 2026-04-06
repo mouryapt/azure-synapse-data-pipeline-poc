@@ -1,0 +1,98 @@
+# Azure Synapse Data Pipeline POC — Configuration
+# All sensitive values (connection strings, secrets) should be sourced
+# from Azure Key Vault via ADF linked service or environment variables.
+# Never commit real credentials to source control.
+
+azure:
+  subscription_id: "<your-subscription-id>"
+  resource_group: "rg-synapse-pipeline-poc"
+  location: "uksouth"
+
+storage:
+  account_name: "<adls-account-name>"
+  account_url: "https://<adls-account-name>.dfs.core.windows.net"
+  containers:
+    bronze: "bronze"
+    silver: "silver"
+    gold: "gold"
+    checkpoints: "checkpoints"
+  # Hierarchical namespace must be enabled on this account
+
+synapse:
+  workspace_name: "<synapse-workspace-name>"
+  workspace_url: "https://<synapse-workspace-name>.dev.azuresynapse.net"
+  spark_pools:
+    medium:
+      name: "sparkpoolmedium"
+      node_size: "Medium"
+      min_executors: 3
+      max_executors: 10
+      auto_pause_minutes: 15
+  sql_serverless:
+    endpoint: "<synapse-workspace-name>-ondemand.sql.azuresynapse.net"
+    database: "gold_db"
+
+adf:
+  factory_name: "<adf-factory-name>"
+  pipelines:
+    bronze_ingest: "PL_Bronze_SqlServer_Ingest"
+    silver_transform: "PL_Silver_Synapse_Transform"
+    gold_load: "PL_Gold_Load_AzureSQL"
+  triggers:
+    daily_bronze:
+      name: "TR_Daily_Bronze_Ingest"
+      schedule: "0 2 * * *"    # 02:00 UTC daily
+      timezone: "UTC"
+
+azure_sql:
+  server: "<azure-sql-server>.database.windows.net"
+  database: "gold_consumption_db"
+  schema: "gold"
+
+key_vault:
+  name: "<key-vault-name>"
+  secrets:
+    sql_connection_string: "kv-sql-connection-string"
+    adls_service_principal_id: "kv-adls-sp-client-id"
+    adls_service_principal_secret: "kv-adls-sp-client-secret"
+
+databricks:
+  workspace_url: "https://<databricks-workspace>.azuredatabricks.net"
+  cluster_id: "<cluster-id>"
+  # Used for Databricks-linked Synapse Spark workloads
+
+pipeline:
+  medallion:
+    bronze_format: "parquet"
+    silver_format: "delta"
+    gold_format: "delta"
+  retention:
+    bronze_days: 30
+    silver_days: 90
+    gold_days: 365
+  data_quality:
+    null_threshold_pct: 5.0        # Max acceptable null % for key columns
+    duplicate_threshold_pct: 0.1   # Max acceptable duplicate % in source
+    freshness_sla_minutes: 90      # Alert if data is older than this
+
+monitoring:
+  alert_email: "data-engineering@haystack.ai"
+  log_analytics_workspace_id: "<log-analytics-workspace-id>"
+  metrics:
+    - pipeline_run_duration_seconds
+    - rows_ingested_bronze
+    - rows_promoted_silver
+    - dq_failure_count
+    - silver_to_gold_latency_minutes
+
+source_tables:
+  - name: "dbo.orders"
+    primary_key: "order_id"
+    incremental_column: "_ingested_at"
+    load_strategy: "incremental"
+    expected_daily_rows: 5000
+  - name: "dbo.customers"
+    primary_key: "customer_id"
+    incremental_column: "created_date"
+    load_strategy: "full"
+    expected_daily_rows: 200
